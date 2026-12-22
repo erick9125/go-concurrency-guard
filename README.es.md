@@ -95,6 +95,8 @@ Ejemplos en `examples/basic`, `examples/retry` y `examples/shutdown`.
 
 El contexto de `Run` o `Submit` es el padre de cada intento. Un timeout de job se puede reintentar si quedan intentos y el padre sigue vivo. La cancelación del padre y los panics no se reintentan.
 
+Si el job devuelve un error propio tras vencer el deadline, el resultado conserva ambos: `errors.Is` reconoce `context.DeadlineExceeded` y el error del job.
+
 ```go
 guard.WithRetry(guard.ExponentialBackoff{
     MaxAttempts:  3,
@@ -115,6 +117,12 @@ Un job que termina su goroutine con `runtime.Goexit` (por ejemplo, con `t.FailNo
 
 `Shutdown` se puede volver a llamar, por ejemplo para seguir esperando tras un timeout. Cada llamada respeta su propio `ctx`, y si vence cancela los jobs restantes. No se debe llamar desde un job del mismo pool con un contexto sin límite: el job se esperaría a sí mismo.
 
+## Estadísticas y hooks
+
+Con el pool en reposo, `Submitted` es igual a `Succeeded + Failed`. Los jobs con timeout o cancelados forman parte de `Failed`. Los envíos que no entran en la cola no cuentan como enviados; solo los rechazados con `ErrQueueFull` suman en `Rejected`.
+
+Los jobs que un `Shutdown` vencido descarta de la cola nunca empiezan: disparan `OnFailure` con `Attempt` 0 y sin `OnStart`.
+
 ## Tests
 
 ```bash
@@ -125,7 +133,7 @@ go vet ./...
 
 ## Limitaciones
 
-Solo in-process. Cancelación cooperativa. Sin rate limiter, cola persistente, prioridades ni DAGs en 0.1.
+Solo in-process. Cancelación cooperativa. Un job que llama a `Run`, o espera un `Future`, de su propio pool puede bloquearse cuando todos los workers están esperando: para trabajo anidado hay que usar otro pool. Sin rate limiter, cola persistente, prioridades ni DAGs en 0.1.
 
 ## Contribuir
 

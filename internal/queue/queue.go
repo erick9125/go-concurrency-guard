@@ -42,14 +42,17 @@ func (q *Queue[T]) Send(ctx context.Context, item T, policy Policy) error {
 		ctx = context.Background()
 	}
 
+	// select picks at random among ready cases, so rule out a closed queue
+	// or a finished context before competing for a free slot.
+	select {
+	case <-q.closed:
+		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
 	if policy == Reject {
-		select {
-		case <-q.closed:
-			return ErrClosed
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
 		select {
 		case <-q.closed:
 			return ErrClosed

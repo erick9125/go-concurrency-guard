@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -610,6 +611,129 @@ func TestExpiredShutdownNeverRunsQueuedJobs(t *testing.T) {
 			t.Fatalf("%d queued jobs ran after shutdown expired", n)
 		}
 		shutdown(t, pool)
+	}
+}
+
+func TestTimeoutKeepsJobErrorAndRetries(t *testing.T) {
+	errDisk := errors.New("disk full")
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"unrelated error", errDisk},
+		{"wrapped cancellation", fmt.Errorf("%w: %w", errDisk, context.Canceled)},
+		{"wrapped deadline", fmt.Errorf("%w: %w", errDisk, context.DeadlineExceeded)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pool := NewPool[int, int](
+				WithWorkers(1),
+				WithJobTimeout(5*time.Millisecond),
+				WithRetry(FixedBackoff{MaxAttempts: 2, Delay: time.Millisecond}),
+			)
+			defer shutdown(t, pool)
+
+			result := pool.Run(context.Background(), []int{1}, func(ctx context.Context, value int) (int, error) {
+				<-ctx.Done()
+				return 0, tt.err
+			})[0]
+			if !errors.Is(result.Err, errDisk) || !errors.Is(result.Err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want both the job error and deadline exceeded", result.Err)
+			}
+			if result.Attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", result.Attempts)
+			}
+			if stats := pool.Stats(); stats.TimedOut != 1 || stats.Cancelled != 0 {
+				t.Fatalf("stats = %+v, want 1 timed out", stats)
+			}
+		})
+	}
+}
+
+func TestCancelledSubmitIsNotCounted(t *testing.T) {
+	pool := NewPool[int, int](WithWorkers(1))
+	defer shutdown(t, pool)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 100; i++ {
+		_, err := pool.Submit(ctx, i, func(ctx context.Context, value int) (int, error) {
+			return value, nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("submit %d err = %v, want canceled", i, err)
+		}
+	}
+	if stats := pool.Stats(); stats.Submitted != 0 || stats.Cancelled != 0 || stats.Rejected != 0 {
+		t.Fatalf("stats = %+v, want no counted jobs", stats)
+	}
+}
+
+func TestExpiredShutdownAccountsForDroppedJobs(t *testing.T) {
+	const queued = 8
+	release := make(chan struct{})
+	tests := []struct {
+		name      string
+		onFailure func()
+	}{
+		{"plain hook", func() {}},
+		{"blocked hook", func() { <-release }},
+		{"goexit hook", func() { runtime.Goexit() }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var failures, dropped atomic.Int32
+			pool := NewPool[int, int](WithWorkers(1), WithQueueSize(queued), WithHooks(Hooks{
+				OnFailure: func(info JobInfo) {
+					failures.Add(1)
+					if info.Attempt == 0 && errors.Is(info.Err, context.DeadlineExceeded) {
+						dropped.Add(1)
+					}
+					tt.onFailure()
+				},
+			}))
+
+			started := make(chan struct{})
+			futures := make([]*Future[int, int], queued+1)
+			for i := range futures {
+				fut, err := pool.Submit(context.Background(), i, func(ctx context.Context, value int) (int, error) {
+					close(started)
+					<-ctx.Done()
+					return 0, ctx.Err()
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				futures[i] = fut
+				if i == 0 {
+					<-started
+				}
+			}
+
+			err := shutdownWithin(t, pool, 20*time.Millisecond)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("shutdown err = %v, want deadline exceeded", err)
+			}
+			if tt.name == "blocked hook" {
+				close(release)
+			}
+			shutdown(t, pool)
+
+			stats := pool.Stats()
+			if stats.Submitted != queued+1 || stats.Failed != queued+1 || stats.Cancelled != queued+1 || stats.TimedOut != 0 {
+				t.Fatalf("stats = %+v, want %d submitted, failed and cancelled", stats, queued+1)
+			}
+			if failures.Load() != queued+1 || dropped.Load() != queued {
+				t.Fatalf("OnFailure calls = %d (%d dropped), want %d (%d)", failures.Load(), dropped.Load(), queued+1, queued)
+			}
+			for i, fut := range futures {
+				select {
+				case <-fut.Done():
+				default:
+					t.Fatalf("job %d never completed", i)
+				}
+			}
+		})
 	}
 }
 
