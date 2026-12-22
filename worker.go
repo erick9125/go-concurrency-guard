@@ -7,11 +7,32 @@ import (
 )
 
 func (p *Pool[T, R]) worker() {
-	defer p.workerWG.Done()
+	var current *job[T, R]
+	defer func() {
+		if current == nil {
+			p.workerWG.Done()
+			return
+		}
+		// The goroutine is unwinding with a job unfinished: either an
+		// unrecovered panic, which must keep crashing, or runtime.Goexit.
+		if rec := recover(); rec != nil {
+			panic(rec)
+		}
+		p.replaceWorker(current)
+	}()
+
 	for {
 		select {
 		case j := <-p.queue.Recv():
+			// Job contexts observe the pool context asynchronously, so check
+			// it directly before starting anything.
+			if p.poolCtx.Err() != nil {
+				p.finishCancelled(j, context.Cause(p.poolCtx))
+				continue
+			}
+			current = j
 			p.runJob(j)
+			current = nil
 			p.jobsWG.Done()
 		case <-p.stopWorkers:
 			return
@@ -19,8 +40,23 @@ func (p *Pool[T, R]) worker() {
 	}
 }
 
+// replaceWorker finishes a job that ended its goroutine with runtime.Goexit
+// and starts a new worker, which inherits the exiting worker's workerWG slot.
+func (p *Pool[T, R]) replaceWorker(j *job[T, R]) {
+	// Deferred because a hook may call runtime.Goexit as well.
+	defer func() {
+		j.future.complete(j.result)
+		p.jobsWG.Done()
+		go p.worker()
+	}()
+	if !j.settled {
+		var zero R
+		p.settle(j, zero, ErrJobExited)
+	}
+}
+
 func (p *Pool[T, R]) runJob(j *job[T, R]) {
-	started := time.Now()
+	j.started = time.Now()
 	p.metrics.Started.Add(1)
 	p.metrics.InFlight.Add(1)
 	defer p.metrics.InFlight.Add(-1)
@@ -32,53 +68,33 @@ func (p *Pool[T, R]) runJob(j *job[T, R]) {
 
 	p.callHook(p.cfg.hooks.OnStart, JobInfo{Index: j.index, Attempt: 1})
 
-	var zero R
 	maxAttempts := 1
 	if p.cfg.retry != nil {
-		maxAttempts = p.cfg.retry.Attempts()
+		maxAttempts = max(1, p.cfg.retry.Attempts())
 	}
 
 	var (
-		value    R
-		lastErr  error
-		attempts int
+		value   R
+		lastErr error
 	)
 
-	for attempts < maxAttempts {
-		if err := j.ctx.Err(); err != nil {
+	for j.attempts < maxAttempts {
+		if err := p.interrupted(j); err != nil {
 			lastErr = err
 			break
 		}
 
-		attempts++
+		j.attempts++
 		value, lastErr = p.invoke(j)
-		if lastErr == nil {
-			result := Result[T, R]{
-				Index:    j.index,
-				Input:    j.value,
-				Value:    value,
-				Attempts: attempts,
-				Duration: time.Since(started),
-			}
-			p.metrics.Succeeded.Add(1)
-			p.callHook(p.cfg.hooks.OnSuccess, JobInfo{
-				Index:    j.index,
-				Attempt:  attempts,
-				Duration: result.Duration,
-			})
-			j.future.complete(result)
-			return
-		}
-
-		if attempts >= maxAttempts || !p.retryable(lastErr, j.ctx) {
+		if lastErr == nil || j.attempts >= maxAttempts || !p.retryable(lastErr, j.ctx) {
 			break
 		}
 
-		delay := p.cfg.retry.NextDelay(attempts)
+		delay := p.cfg.retry.NextDelay(j.attempts)
 		p.metrics.Retried.Add(1)
 		p.callHook(p.cfg.hooks.OnRetry, JobInfo{
 			Index:   j.index,
-			Attempt: attempts,
+			Attempt: j.attempts,
 			Err:     lastErr,
 		})
 		if err := sleep(j.ctx, delay); err != nil {
@@ -87,26 +103,48 @@ func (p *Pool[T, R]) runJob(j *job[T, R]) {
 		}
 	}
 
-	if lastErr == nil {
-		lastErr = j.ctx.Err()
+	if lastErr != nil {
+		var zero R
+		value = zero
 	}
+	p.settle(j, value, lastErr)
+	j.future.complete(j.result)
+}
 
-	result := Result[T, R]{
+// interrupted reports why a job must not start another attempt, if any.
+func (p *Pool[T, R]) interrupted(j *job[T, R]) error {
+	if err := j.ctx.Err(); err != nil {
+		return err
+	}
+	return p.poolCtx.Err()
+}
+
+// settle records the outcome of a job and runs its final hook. The caller
+// completes the future.
+func (p *Pool[T, R]) settle(j *job[T, R], value R, err error) {
+	j.result = Result[T, R]{
 		Index:    j.index,
 		Input:    j.value,
-		Value:    zero,
-		Err:      lastErr,
-		Attempts: attempts,
-		Duration: time.Since(started),
+		Value:    value,
+		Err:      err,
+		Attempts: j.attempts,
+		Duration: time.Since(j.started),
 	}
-	p.recordFailure(lastErr)
-	p.callHook(p.cfg.hooks.OnFailure, JobInfo{
+	j.settled = true
+
+	hook := p.cfg.hooks.OnSuccess
+	if err != nil {
+		hook = p.cfg.hooks.OnFailure
+		p.recordFailure(err)
+	} else {
+		p.metrics.Succeeded.Add(1)
+	}
+	p.callHook(hook, JobInfo{
 		Index:    j.index,
-		Attempt:  attempts,
-		Err:      lastErr,
-		Duration: result.Duration,
+		Attempt:  j.attempts,
+		Err:      err,
+		Duration: j.result.Duration,
 	})
-	j.future.complete(result)
 }
 
 func (p *Pool[T, R]) invoke(j *job[T, R]) (value R, err error) {

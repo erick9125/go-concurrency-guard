@@ -13,6 +13,9 @@ var (
 	ErrPoolClosed = errors.New("guard: pool is closed")
 	ErrNilJob     = errors.New("guard: job function is nil")
 	ErrPanic      = errors.New("guard: job panicked")
+	// ErrJobExited reports a job whose goroutine ended through
+	// runtime.Goexit, for example by calling testing.T.FailNow.
+	ErrJobExited = errors.New("guard: job exited its goroutine")
 )
 
 // PanicError is returned when a job panics and panic recovery is enabled.

@@ -23,9 +23,9 @@ type Pool[T, R any] struct {
 	jobsWG      sync.WaitGroup
 	workerWG    sync.WaitGroup
 	poolCtx     context.Context
-	poolCancel  context.CancelFunc
+	poolCancel  context.CancelCauseFunc
 	stopWorkers chan struct{}
-	stopOnce    sync.Once
+	stopped     chan struct{}
 	nextIndex   atomic.Int64
 }
 
@@ -38,7 +38,7 @@ func NewPool[T, R any](opts ...Option) *Pool[T, R] {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	p := &Pool[T, R]{
 		cfg:         cfg,
 		queue:       queue.New[*job[T, R]](cfg.queueSize),
@@ -46,6 +46,7 @@ func NewPool[T, R any](opts ...Option) *Pool[T, R] {
 		poolCtx:     ctx,
 		poolCancel:  cancel,
 		stopWorkers: make(chan struct{}),
+		stopped:     make(chan struct{}),
 	}
 	p.startWorkers()
 	return p
@@ -161,44 +162,51 @@ func (p *Pool[T, R]) Run(ctx context.Context, values []T, fn JobFunc[T, R]) []Re
 // If ctx expires, queued jobs are cancelled and Shutdown returns ctx.Err().
 // In-flight jobs are asked to stop through the pool context; they must
 // observe cancellation for a timed shutdown to finish promptly.
+//
+// Shutdown may be called more than once. Every call waits for the workers
+// to exit, bounded by its own ctx. A job must not call Shutdown on its own
+// pool with an unbounded ctx, since it would wait for itself.
 func (p *Pool[T, R]) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		p.workerWG.Wait()
-		return nil
-	}
+	first := !p.closed
 	p.closed = true
 	p.mu.Unlock()
 
-	p.queue.Close()
-	p.submitWG.Wait()
+	if first {
+		p.queue.Close()
+		go p.stopWhenIdle()
+	}
 
-	done := make(chan struct{})
-	go func() {
-		p.jobsWG.Wait()
-		close(done)
-	}()
+	// Prefer success when the pool has already stopped.
+	select {
+	case <-p.stopped:
+		return nil
+	default:
+	}
 
 	select {
-	case <-done:
-		p.stopOnce.Do(func() { close(p.stopWorkers) })
-		p.workerWG.Wait()
-		p.poolCancel()
+	case <-p.stopped:
 		return nil
 	case <-ctx.Done():
-		p.poolCancel()
-		p.drainQueued(ctx.Err())
-		go func() {
-			p.jobsWG.Wait()
-			p.stopOnce.Do(func() { close(p.stopWorkers) })
-		}()
+		p.poolCancel(ctx.Err())
+		p.drainQueued(context.Cause(p.poolCtx))
 		return ctx.Err()
 	}
+}
+
+// stopWhenIdle runs once, after the pool is closed. It waits for accepted
+// jobs, then releases the workers.
+func (p *Pool[T, R]) stopWhenIdle() {
+	p.submitWG.Wait()
+	p.jobsWG.Wait()
+	close(p.stopWorkers)
+	p.workerWG.Wait()
+	p.poolCancel(nil)
+	close(p.stopped)
 }
 
 // Stats returns a race-safe snapshot of pool counters.

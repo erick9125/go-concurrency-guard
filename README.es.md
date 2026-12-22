@@ -103,13 +103,17 @@ guard.WithRetry(guard.ExponentialBackoff{
 })
 ```
 
-`MaxAttempts` incluye el primer intento. El jitter reparte cada espera en `[delay*(1-jitter), delay*(1+jitter)]`.
+`MaxAttempts` incluye el primer intento. Un job siempre se ejecuta al menos una vez, aunque una `Strategy` propia devuelva menos de 1 en `Attempts`. El jitter reparte cada espera en `[delay*(1-jitter), delay*(1+jitter)]`.
 
 ## Panic recovery y shutdown
 
 La recuperación de panics está activa por defecto. Un panic se convierte en `*PanicError` y el worker sigue vivo. Los panics no se reintentan.
 
+Un job que termina su goroutine con `runtime.Goexit` (por ejemplo, con `t.FailNow`) falla con `ErrJobExited`. No se reintenta y el pool reemplaza el worker.
+
 `Shutdown` deja de aceptar trabajo y espera los jobs enviados. Si el contexto vence, cancela los jobs, completa los que seguían en cola y devuelve `ctx.Err()`. Después de apagar el pool, `Submit` devuelve `ErrPoolClosed`.
+
+`Shutdown` se puede volver a llamar, por ejemplo para seguir esperando tras un timeout. Cada llamada respeta su propio `ctx`, y si vence cancela los jobs restantes. No se debe llamar desde un job del mismo pool con un contexto sin límite: el job se esperaría a sí mismo.
 
 ## Tests
 
