@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -411,6 +412,221 @@ func TestNilJobFunction(t *testing.T) {
 	results := pool.Run(context.Background(), []int{1, 2}, nil)
 	if !errors.Is(results[0].Err, ErrNilJob) || !errors.Is(results[1].Err, ErrNilJob) {
 		t.Fatalf("results = %+v", results)
+	}
+}
+
+type zeroAttempts struct{}
+
+func (zeroAttempts) Attempts() int               { return 0 }
+func (zeroAttempts) NextDelay(int) time.Duration { return 0 }
+
+func TestStrategyWithZeroAttemptsStillRunsJob(t *testing.T) {
+	pool := NewPool[int, int](WithWorkers(1), WithRetry(zeroAttempts{}))
+	defer shutdown(t, pool)
+
+	result := pool.Run(context.Background(), []int{4}, func(ctx context.Context, value int) (int, error) {
+		return value * 2, nil
+	})[0]
+	if result.Err != nil || result.Value != 8 || result.Attempts != 1 {
+		t.Fatalf("result = %+v, want value 8 after 1 attempt", result)
+	}
+}
+
+func TestGoexitFailsJobAndKeepsPoolUsable(t *testing.T) {
+	exit := func() { runtime.Goexit() }
+	double := func(ctx context.Context, value int) (int, error) { return value * 2, nil }
+
+	tests := []struct {
+		name    string
+		hooks   Hooks
+		fn      JobFunc[int, int]
+		wantErr error
+		failed  uint64
+	}{
+		{
+			name: "job",
+			fn: func(ctx context.Context, value int) (int, error) {
+				if value == 1 {
+					exit()
+				}
+				return value * 2, nil
+			},
+			wantErr: ErrJobExited,
+			failed:  1,
+		},
+		{
+			name: "start hook",
+			hooks: Hooks{OnStart: func(info JobInfo) {
+				if info.Index == 0 {
+					exit()
+				}
+			}},
+			fn:      double,
+			wantErr: ErrJobExited,
+			failed:  1,
+		},
+		{
+			name: "success hook",
+			hooks: Hooks{OnSuccess: func(info JobInfo) {
+				if info.Index == 0 {
+					exit()
+				}
+			}},
+			fn: double,
+		},
+		{
+			name:  "job and failure hook",
+			hooks: Hooks{OnFailure: func(JobInfo) { exit() }},
+			fn: func(ctx context.Context, value int) (int, error) {
+				if value == 1 {
+					exit()
+				}
+				return value * 2, nil
+			},
+			wantErr: ErrJobExited,
+			failed:  1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pool := NewPool[int, int](WithWorkers(1), WithHooks(tt.hooks))
+			defer shutdown(t, pool)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			for i, wantErr := range []error{tt.wantErr, nil} {
+				fut, err := pool.Submit(ctx, i+1, tt.fn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := fut.Wait(ctx)
+				if err != nil {
+					t.Fatalf("job %d never finished: %v", i, err)
+				}
+				if !errors.Is(result.Err, wantErr) {
+					t.Fatalf("job %d err = %v, want %v", i, result.Err, wantErr)
+				}
+			}
+			if stats := pool.Stats(); stats.Failed != tt.failed || stats.Succeeded != 2-tt.failed {
+				t.Fatalf("stats = %+v, want %d failed", stats, tt.failed)
+			}
+		})
+	}
+}
+
+func TestRepeatedShutdownHonorsContext(t *testing.T) {
+	pool := NewPool[int, int](WithWorkers(1))
+	started := make(chan struct{})
+	release := make(chan struct{})
+	_, err := pool.Submit(context.Background(), 1, func(ctx context.Context, value int) (int, error) {
+		close(started)
+		<-release
+		return value, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	for i := 0; i < 2; i++ {
+		if err := shutdownWithin(t, pool, 20*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown %d err = %v, want deadline exceeded", i, err)
+		}
+	}
+	close(release)
+	shutdown(t, pool)
+}
+
+func TestShutdownTimeoutNotBlockedBySubmitHook(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	pool := NewPool[int, int](WithWorkers(1), WithHooks(Hooks{
+		OnSubmit: func(JobInfo) {
+			close(entered)
+			<-release
+		},
+	}))
+	go func() {
+		_, _ = pool.Submit(context.Background(), 1, func(ctx context.Context, value int) (int, error) {
+			return value, nil
+		})
+	}()
+	<-entered
+
+	err := shutdownWithin(t, pool, 20*time.Millisecond)
+	close(release)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown err = %v, want deadline exceeded", err)
+	}
+	shutdown(t, pool)
+}
+
+func TestExpiredShutdownNeverRunsQueuedJobs(t *testing.T) {
+	const workers, queued = 4, 32
+	for round := 0; round < 100; round++ {
+		pool := NewPool[int, int](WithWorkers(workers), WithQueueSize(queued))
+
+		var busy sync.WaitGroup
+		busy.Add(workers)
+		for i := 0; i < workers; i++ {
+			_, err := pool.Submit(context.Background(), i, func(ctx context.Context, value int) (int, error) {
+				busy.Done()
+				<-ctx.Done()
+				return 0, ctx.Err()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		busy.Wait()
+
+		var executed atomic.Int32
+		futures := make([]*Future[int, int], queued)
+		for i := range futures {
+			fut, err := pool.Submit(context.Background(), i, func(ctx context.Context, value int) (int, error) {
+				executed.Add(1)
+				return value, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			futures[i] = fut
+		}
+
+		if err := shutdownWithin(t, pool, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown err = %v, want deadline exceeded", err)
+		}
+		for i, fut := range futures {
+			result, err := fut.Wait(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(result.Err, context.DeadlineExceeded) {
+				t.Fatalf("queued job %d err = %v, want deadline exceeded", i, result.Err)
+			}
+		}
+		if n := executed.Load(); n != 0 {
+			t.Fatalf("%d queued jobs ran after shutdown expired", n)
+		}
+		shutdown(t, pool)
+	}
+}
+
+// shutdownWithin calls Shutdown with the given timeout and fails the test if
+// the call does not return shortly after it expires.
+func shutdownWithin[T, R any](t *testing.T, pool *Pool[T, R], timeout time.Duration) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- pool.Shutdown(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout + 2*time.Second):
+		t.Fatal("Shutdown ignored its context")
+		return nil
 	}
 }
 

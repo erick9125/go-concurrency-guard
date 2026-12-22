@@ -14,4 +14,7 @@ Initial release of Go Concurrency Guard.
 - Configurable panic recovery
 - Graceful shutdown that drains in-flight work
 - Atomic execution statistics and optional hooks
+- `ErrJobExited` for jobs that end through `runtime.Goexit`; the worker is replaced
+- `Shutdown` can be called repeatedly, and each call honors its own context
+- Jobs always run at least once, whatever a custom retry strategy returns
 - Concurrent tests, race detector coverage, and benchmarks

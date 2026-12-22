@@ -158,13 +158,15 @@ guard.WithRetry(guard.ExponentialBackoff{
 })
 ```
 
-`MaxAttempts` includes the first try. Jitter spreads each delay across `[delay*(1-jitter), delay*(1+jitter)]`. Backoff sleeps are cancelled with the job context.
+`MaxAttempts` includes the first try. A job always runs at least once, even if a custom `Strategy` returns less than 1 from `Attempts`. Jitter spreads each delay across `[delay*(1-jitter), delay*(1+jitter)]`. Backoff sleeps are cancelled with the job context.
 
 ## Panic recovery
 
 Recovery is enabled by default. A panicking job becomes a `*PanicError` that unwraps to `ErrPanic`, and the worker stays alive. Disable recovery with `WithRecoverPanics(false)` only when a panic should crash the process.
 
 Panics are not retried.
+
+A job that ends its goroutine with `runtime.Goexit` (for example through `t.FailNow`) fails with `ErrJobExited`. It is not retried, and the pool replaces the worker.
 
 ## Shutdown
 
@@ -177,6 +179,8 @@ if err := pool.Shutdown(ctx); err != nil {
 ```
 
 `Shutdown` stops accepting work and waits for submitted jobs. If `ctx` expires, the pool cancels its jobs, completes queued work with that error, and returns `ctx.Err()`. After shutdown, `Submit` returns `ErrPoolClosed`.
+
+`Shutdown` can be called again, for example to keep waiting after a timeout. Each call honors its own `ctx`, and any call whose `ctx` expires cancels the remaining jobs. Do not call it from a job of the same pool with an unbounded context: the job would wait for itself.
 
 ## Results and stats
 

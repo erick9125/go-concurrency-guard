@@ -1,6 +1,9 @@
 package guard
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // JobFunc is the unit of work executed by a pool. Implementations
 // should return promptly when ctx is cancelled or times out.
@@ -13,4 +16,10 @@ type job[T, R any] struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	future *Future[T, R]
+
+	// Execution state, touched only by the worker goroutine running the job.
+	started  time.Time
+	attempts int
+	settled  bool
+	result   Result[T, R]
 }

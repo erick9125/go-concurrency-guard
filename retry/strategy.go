@@ -4,7 +4,8 @@ import "time"
 
 // Strategy decides how many times a job may run and how long to wait
 // between attempts. Attempt numbers passed to NextDelay are 1-based and
-// identify the attempt that just failed.
+// identify the attempt that just failed. The pool always runs a job at
+// least once, even if Attempts returns less than 1.
 type Strategy interface {
 	Attempts() int
 	NextDelay(attempt int) time.Duration
