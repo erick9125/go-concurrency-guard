@@ -138,6 +138,8 @@ Workers are started in `NewPool` and stopped in `Shutdown`. The queue is a buffe
 
 The context passed to `Run` or `Submit` is the parent of every attempt. Cancelling it stops retries and is visible to jobs that select on `ctx.Done()`.
 
+If the job returns its own error after the deadline, the result keeps both: `errors.Is` matches `context.DeadlineExceeded` and the job error.
+
 A job timeout can be retried if attempts remain and the parent context is still alive. Parent cancellation and panics are not retried.
 
 ## Retry, backoff, and jitter
@@ -192,7 +194,9 @@ stats := pool.Stats()
 
 `Stats` reports submitted, started, succeeded, failed, retried, timed out, cancelled, panicked, and rejected counts, plus in-flight jobs and queue occupancy.
 
-Hooks (`OnSubmit`, `OnStart`, `OnRetry`, `OnSuccess`, `OnFailure`) run on the worker or submit path. A panicking hook is recovered.
+Once the pool is idle, `Submitted` equals `Succeeded + Failed`. Timed out and cancelled jobs are part of `Failed`. Submissions that never enter the queue are not counted as submitted; only those refused with `ErrQueueFull` add to `Rejected`.
+
+Hooks (`OnSubmit`, `OnStart`, `OnRetry`, `OnSuccess`, `OnFailure`) run on the worker or submit path. A panicking hook is recovered. Jobs dropped from the queue by an expired `Shutdown` never start: they trigger `OnFailure` with `Attempt` 0 and no `OnStart`.
 
 ## Testing
 
@@ -217,6 +221,7 @@ Run that command on your machine and publish the numbers you actually measured. 
 
 - In-process only
 - Cooperative cancellation: jobs must observe `context.Context`
+- No nested waits: a job that calls `Run`, or waits on a `Future`, of its own pool can deadlock once every worker is waiting. Use a separate pool
 - No rate limiter in 0.1
 - No persistent queue, priorities, or DAG execution
 

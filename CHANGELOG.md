@@ -17,4 +17,7 @@ Initial release of Go Concurrency Guard.
 - `ErrJobExited` for jobs that end through `runtime.Goexit`; the worker is replaced
 - `Shutdown` can be called repeatedly, and each call honors its own context
 - Jobs always run at least once, whatever a custom retry strategy returns
+- A timed-out attempt reports both the deadline and the error returned by the job
+- `Submit` never accepts a job whose context has already ended
+- Jobs dropped by an expired `Shutdown` count as failed and trigger `OnFailure`
 - Concurrent tests, race detector coverage, and benchmarks

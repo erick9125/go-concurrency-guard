@@ -34,6 +34,10 @@ type JobInfo struct {
 
 // Hooks are optional callbacks invoked around job execution.
 // A panicking hook is recovered so it cannot take down a worker.
+//
+// Every accepted job ends in exactly one OnSuccess or OnFailure. Jobs that
+// an expired Shutdown removes from the queue never start: they get OnFailure
+// with Attempt 0 and no OnStart, possibly after their Future completes.
 type Hooks struct {
 	OnSubmit  func(JobInfo)
 	OnStart   func(JobInfo)
@@ -42,18 +46,19 @@ type Hooks struct {
 	OnFailure func(JobInfo)
 }
 
-// Stats is a snapshot of pool counters at a point in time.
+// Stats is a snapshot of pool counters at a point in time. Once the pool is
+// idle, Submitted equals Succeeded plus Failed.
 type Stats struct {
-	Submitted   uint64
-	Started     uint64
-	Succeeded   uint64
-	Failed      uint64
-	Retried     uint64
-	TimedOut    uint64
-	Cancelled   uint64
-	Panicked    uint64
-	Rejected    uint64
-	InFlight    int64
+	Submitted   uint64 // jobs accepted into the queue
+	Started     uint64 // jobs picked up by a worker to run
+	Succeeded   uint64 // jobs that finished without error
+	Failed      uint64 // jobs that finished with an error, including dropped ones
+	Retried     uint64 // retries across all jobs
+	TimedOut    uint64 // failed jobs whose error is a deadline
+	Cancelled   uint64 // failed jobs that were cancelled or dropped by Shutdown
+	Panicked    uint64 // recovered job panics
+	Rejected    uint64 // submissions refused with ErrQueueFull; not in Submitted
+	InFlight    int64  // jobs running now
 	QueueLength int
 	QueueCap    int
 	Workers     int

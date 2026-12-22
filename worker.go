@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -24,14 +25,16 @@ func (p *Pool[T, R]) worker() {
 	for {
 		select {
 		case j := <-p.queue.Recv():
+			current = j
 			// Job contexts observe the pool context asynchronously, so check
 			// it directly before starting anything.
 			if p.poolCtx.Err() != nil {
-				p.finishCancelled(j, context.Cause(p.poolCtx))
-				continue
+				p.drop(j)
+				p.notify(j)
+				j.future.complete(j.result)
+			} else {
+				p.runJob(j)
 			}
-			current = j
-			p.runJob(j)
 			current = nil
 			p.jobsWG.Done()
 		case <-p.stopWorkers:
@@ -122,29 +125,75 @@ func (p *Pool[T, R]) interrupted(j *job[T, R]) error {
 // settle records the outcome of a job and runs its final hook. The caller
 // completes the future.
 func (p *Pool[T, R]) settle(j *job[T, R], value R, err error) {
+	p.record(j, value, err)
+	p.notify(j)
+}
+
+// drop records a job that will never start because the pool was cancelled.
+func (p *Pool[T, R]) drop(j *job[T, R]) {
+	j.cancel()
+	var zero R
+	p.record(j, zero, context.Cause(p.poolCtx))
+}
+
+func (p *Pool[T, R]) record(j *job[T, R], value R, err error) {
+	var duration time.Duration
+	if !j.started.IsZero() {
+		duration = time.Since(j.started)
+	}
 	j.result = Result[T, R]{
 		Index:    j.index,
 		Input:    j.value,
 		Value:    value,
 		Err:      err,
 		Attempts: j.attempts,
-		Duration: time.Since(j.started),
+		Duration: duration,
 	}
 	j.settled = true
 
-	hook := p.cfg.hooks.OnSuccess
-	if err != nil {
-		hook = p.cfg.hooks.OnFailure
-		p.recordFailure(err)
-	} else {
+	if err == nil {
 		p.metrics.Succeeded.Add(1)
+		return
+	}
+	p.metrics.Failed.Add(1)
+	switch {
+	case j.started.IsZero():
+		// Dropped by Shutdown. The error may be the shutdown deadline, which
+		// is not a job timeout.
+		p.metrics.Cancelled.Add(1)
+	case errors.Is(err, context.DeadlineExceeded):
+		p.metrics.TimedOut.Add(1)
+	case errors.Is(err, context.Canceled):
+		p.metrics.Cancelled.Add(1)
+	}
+}
+
+// notify runs the final hook for a recorded job.
+func (p *Pool[T, R]) notify(j *job[T, R]) {
+	hook := p.cfg.hooks.OnSuccess
+	if j.result.Err != nil {
+		hook = p.cfg.hooks.OnFailure
 	}
 	p.callHook(hook, JobInfo{
 		Index:    j.index,
 		Attempt:  j.attempts,
-		Err:      err,
+		Err:      j.result.Err,
 		Duration: j.result.Duration,
 	})
+}
+
+// notifyDropped runs the final hook of each job in order and releases it.
+// Each step hands over to a new goroutine because a hook may call
+// runtime.Goexit; only one runs at a time.
+func (p *Pool[T, R]) notifyDropped(jobs []*job[T, R]) {
+	if len(jobs) == 0 {
+		return
+	}
+	defer func() {
+		p.jobsWG.Done()
+		go p.notifyDropped(jobs[1:])
+	}()
+	p.notify(jobs[0])
 }
 
 func (p *Pool[T, R]) invoke(j *job[T, R]) (value R, err error) {
@@ -166,8 +215,9 @@ func (p *Pool[T, R]) invoke(j *job[T, R]) (value R, err error) {
 	}()
 
 	value, err = j.fn(ctx, j.value)
-	if err != nil && ctx.Err() != nil && j.ctx.Err() == nil {
-		return value, ctx.Err()
+	if err != nil && ctx.Err() != nil && j.ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+		// The attempt timed out: report it without hiding the job's error.
+		err = fmt.Errorf("%w: %w", ctx.Err(), err)
 	}
 	return value, err
 }
@@ -179,23 +229,15 @@ func (p *Pool[T, R]) retryable(err error, ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) {
+	// A timed-out attempt stays retryable even if the job also reports
+	// a cancellation of its own.
+	if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if errors.Is(err, ErrPanic) {
 		return false
 	}
 	return true
-}
-
-func (p *Pool[T, R]) recordFailure(err error) {
-	p.metrics.Failed.Add(1)
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		p.metrics.TimedOut.Add(1)
-	case errors.Is(err, context.Canceled):
-		p.metrics.Cancelled.Add(1)
-	}
 }
 
 func (p *Pool[T, R]) callHook(hook func(JobInfo), info JobInfo) {

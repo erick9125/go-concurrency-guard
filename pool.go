@@ -97,9 +97,6 @@ func (p *Pool[T, R]) Submit(ctx context.Context, value T, fn JobFunc[T, R]) (*Fu
 		if errors.Is(mapped, ErrQueueFull) {
 			p.metrics.Rejected.Add(1)
 		}
-		if errors.Is(mapped, context.Canceled) || errors.Is(mapped, context.DeadlineExceeded) {
-			p.metrics.Cancelled.Add(1)
-		}
 		return nil, mapped
 	}
 
@@ -111,6 +108,10 @@ func (p *Pool[T, R]) Submit(ctx context.Context, value T, fn JobFunc[T, R]) (*Fu
 // Run executes every value with fn and returns results in input order.
 // When the queue is full and the policy is BlockOnFull, Run waits.
 // Jobs that cannot be submitted receive the submit error.
+//
+// Do not call Run from a job of the same pool: the job holds a worker while
+// it waits, so the pool deadlocks once every worker is waiting. Use a
+// separate pool for nested work.
 func (p *Pool[T, R]) Run(ctx context.Context, values []T, fn JobFunc[T, R]) []Result[T, R] {
 	if ctx == nil {
 		ctx = context.Background()
@@ -193,7 +194,7 @@ func (p *Pool[T, R]) Shutdown(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		p.poolCancel(ctx.Err())
-		p.drainQueued(context.Cause(p.poolCtx))
+		p.drainQueued()
 		return ctx.Err()
 	}
 }
@@ -229,30 +230,20 @@ func (p *Pool[T, R]) Stats() Stats {
 	}
 }
 
-func (p *Pool[T, R]) drainQueued(err error) {
+// drainQueued completes every queued job without running it. Hooks run in
+// the background so a slow one cannot hold Shutdown past its deadline.
+func (p *Pool[T, R]) drainQueued() {
+	var dropped []*job[T, R]
 	for {
 		j, ok := p.queue.TryRecv()
 		if !ok {
-			return
+			break
 		}
-		p.finishCancelled(j, err)
+		p.drop(j)
+		j.future.complete(j.result)
+		dropped = append(dropped, j)
 	}
-}
-
-func (p *Pool[T, R]) finishCancelled(j *job[T, R], err error) {
-	if err == nil {
-		err = context.Canceled
-	}
-	p.metrics.Cancelled.Add(1)
-	j.future.complete(Result[T, R]{
-		Index: j.index,
-		Input: j.value,
-		Err:   err,
-	})
-	if j.cancel != nil {
-		j.cancel()
-	}
-	p.jobsWG.Done()
+	go p.notifyDropped(dropped)
 }
 
 func mapQueueError(err error) error {

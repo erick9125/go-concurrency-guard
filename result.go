@@ -67,6 +67,7 @@ func (f *Future[T, R]) complete(result Result[T, R]) {
 
 // Wait blocks until the job finishes or ctx is cancelled.
 // Cancelling ctx does not cancel the job; use the context passed to Submit.
+// Waiting from a job on another job of the same pool can deadlock; see Run.
 func (f *Future[T, R]) Wait(ctx context.Context) (Result[T, R], error) {
 	if ctx == nil {
 		ctx = context.Background()
