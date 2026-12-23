@@ -26,6 +26,11 @@ const (
 
 // JobInfo is the payload delivered to execution hooks.
 type JobInfo struct {
+	// ID is unique within the pool. IDs grow but may have gaps, because
+	// submissions that fail also use one.
+	ID int64
+	// Index matches Result.Index: the position in the batch for Run, and
+	// the same number as ID for Submit.
 	Index    int
 	Attempt  int
 	Err      error
@@ -34,6 +39,9 @@ type JobInfo struct {
 
 // Hooks are optional callbacks invoked around job execution.
 // A panicking hook is recovered so it cannot take down a worker.
+//
+// OnSubmit returns before any other hook of the same job starts. A slow
+// OnSubmit therefore delays its job and holds the worker that picked it up.
 //
 // Every accepted job ends in exactly one OnSuccess or OnFailure. Jobs that
 // an expired Shutdown removes from the queue never start: they get OnFailure

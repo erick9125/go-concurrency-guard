@@ -160,11 +160,11 @@ guard.WithRetry(guard.ExponentialBackoff{
 })
 ```
 
-`MaxAttempts` includes the first try. A job always runs at least once, even if a custom `Strategy` returns less than 1 from `Attempts`. Jitter spreads each delay across `[delay*(1-jitter), delay*(1+jitter)]`. Backoff sleeps are cancelled with the job context.
+`MaxAttempts` includes the first try. A job always runs at least once, even if a custom `Strategy` returns less than 1 from `Attempts`. Jitter spreads each delay across `[delay*(1-jitter), delay*(1+jitter)]`; exponential backoff cuts that range at `MaxDelay`. A `Delay` or `InitialDelay` of zero falls back to 100ms. Backoff sleeps are cancelled with the job context.
 
 ## Panic recovery
 
-Recovery is enabled by default. A panicking job becomes a `*PanicError` that unwraps to `ErrPanic`, and the worker stays alive. Disable recovery with `WithRecoverPanics(false)` only when a panic should crash the process.
+Recovery is enabled by default. A panicking job becomes a `*PanicError` that matches `ErrPanic` with `errors.Is` (and the original error, if the job panicked with one), and the worker stays alive. Disable recovery with `WithRecoverPanics(false)` only when a panic should crash the process.
 
 Panics are not retried.
 
@@ -196,7 +196,11 @@ stats := pool.Stats()
 
 Once the pool is idle, `Submitted` equals `Succeeded + Failed`. Timed out and cancelled jobs are part of `Failed`. Submissions that never enter the queue are not counted as submitted; only those refused with `ErrQueueFull` add to `Rejected`.
 
-Hooks (`OnSubmit`, `OnStart`, `OnRetry`, `OnSuccess`, `OnFailure`) run on the worker or submit path. A panicking hook is recovered. Jobs dropped from the queue by an expired `Shutdown` never start: they trigger `OnFailure` with `Attempt` 0 and no `OnStart`.
+Hooks (`OnSubmit`, `OnStart`, `OnRetry`, `OnSuccess`, `OnFailure`) run on the worker or submit path. A panicking hook is recovered.
+
+`JobInfo.Index` matches `Result.Index`, and `JobInfo.ID` is unique within the pool, which tells apart jobs from different `Run` calls. `OnSubmit` returns before the other hooks of the same job start, so keep it fast: it delays the job and holds a worker.
+
+Jobs dropped from the queue by an expired `Shutdown` never start: they trigger `OnFailure` with `Attempt` 0 and no `OnStart`.
 
 ## Testing
 

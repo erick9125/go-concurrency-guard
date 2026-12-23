@@ -737,6 +737,138 @@ func TestExpiredShutdownAccountsForDroppedJobs(t *testing.T) {
 	}
 }
 
+func TestHookIndexMatchesResultAndIDIsUnique(t *testing.T) {
+	var mu sync.Mutex
+	inputs := make(map[int64]int) // job ID to batch index
+	pool := NewPool[int, int](WithWorkers(2), WithHooks(Hooks{
+		OnSuccess: func(info JobInfo) {
+			mu.Lock()
+			defer mu.Unlock()
+			inputs[info.ID] = info.Index
+		},
+	}))
+	defer shutdown(t, pool)
+
+	const batches, size = 3, 4
+	for batch := 0; batch < batches; batch++ {
+		results := pool.Run(context.Background(), make([]int, size), func(ctx context.Context, value int) (int, error) {
+			return value, nil
+		})
+		for i, result := range results {
+			if result.Index != i {
+				t.Fatalf("batch %d result %d index = %d", batch, i, result.Index)
+			}
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(inputs) != batches*size {
+		t.Fatalf("got %d distinct IDs, want %d", len(inputs), batches*size)
+	}
+	for id, index := range inputs {
+		if want := int(id) % size; index != want {
+			t.Fatalf("job ID %d hook index = %d, want %d", id, index, want)
+		}
+	}
+}
+
+func TestOnSubmitRunsBeforeOtherHooks(t *testing.T) {
+	var announced sync.Map
+	var early atomic.Int32
+	check := func(info JobInfo) {
+		if _, ok := announced.Load(info.ID); !ok {
+			early.Add(1)
+		}
+	}
+	pool := NewPool[int, int](WithWorkers(2), WithQueueSize(8), WithHooks(Hooks{
+		OnSubmit: func(info JobInfo) {
+			time.Sleep(2 * time.Millisecond)
+			announced.Store(info.ID, true)
+		},
+		OnStart:   check,
+		OnFailure: check,
+	}))
+
+	for i := 0; i < 8; i++ {
+		_, err := pool.Submit(context.Background(), i, func(ctx context.Context, value int) (int, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := shutdownWithin(t, pool, 10*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown err = %v, want deadline exceeded", err)
+	}
+	shutdown(t, pool)
+	if n := early.Load(); n != 0 {
+		t.Fatalf("%d hooks ran before OnSubmit returned", n)
+	}
+}
+
+func TestGoexitInSubmitHookDoesNotBlockPool(t *testing.T) {
+	pool := NewPool[int, int](WithWorkers(1), WithHooks(Hooks{
+		OnSubmit: func(JobInfo) { runtime.Goexit() },
+	}))
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_, _ = pool.Submit(context.Background(), 1, func(ctx context.Context, value int) (int, error) {
+			return value, nil
+		})
+	}()
+	<-exited
+	shutdown(t, pool)
+	if stats := pool.Stats(); stats.Succeeded != 1 {
+		t.Fatalf("stats = %+v, want 1 succeeded", stats)
+	}
+}
+
+func TestInFlightIsZeroOnceJobsComplete(t *testing.T) {
+	pool := NewPool[int, int](WithWorkers(2))
+	defer shutdown(t, pool)
+
+	for i := 0; i < 2000; i++ {
+		pool.Run(context.Background(), []int{i}, func(ctx context.Context, value int) (int, error) {
+			if value%100 == 0 {
+				runtime.Goexit()
+			}
+			return value, nil
+		})
+		if n := pool.Stats().InFlight; n != 0 {
+			t.Fatalf("run %d: InFlight = %d, want 0", i, n)
+		}
+	}
+}
+
+func TestPanicErrorExposesCause(t *testing.T) {
+	for _, cause := range []error{errors.New("cause"), context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			pool := NewPool[int, int](
+				WithWorkers(1),
+				WithRetry(FixedBackoff{MaxAttempts: 3, Delay: time.Millisecond}),
+			)
+			defer shutdown(t, pool)
+
+			result := pool.Run(context.Background(), []int{1}, func(ctx context.Context, value int) (int, error) {
+				panic(cause)
+			})[0]
+			if !errors.Is(result.Err, ErrPanic) || !errors.Is(result.Err, cause) {
+				t.Fatalf("err = %v, want both ErrPanic and the cause", result.Err)
+			}
+			if result.Attempts != 1 {
+				t.Fatalf("attempts = %d, want 1", result.Attempts)
+			}
+			stats := pool.Stats()
+			if stats.Panicked != 1 || stats.Failed != 1 || stats.TimedOut != 0 || stats.Cancelled != 0 {
+				t.Fatalf("stats = %+v, want only a panic", stats)
+			}
+		})
+	}
+}
+
 // shutdownWithin calls Shutdown with the given timeout and fails the test if
 // the call does not return shortly after it expires.
 func shutdownWithin[T, R any](t *testing.T, pool *Pool[T, R], timeout time.Duration) error {

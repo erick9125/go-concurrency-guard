@@ -1,6 +1,9 @@
 package retry
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 const (
 	defaultInitialDelay = 100 * time.Millisecond
@@ -10,7 +13,7 @@ const (
 
 // ExponentialBackoff grows the wait after each failed attempt.
 // Zero values fall back to 100ms initial delay, multiplier 2, 2s cap,
-// and no jitter.
+// and no jitter. MaxDelay also bounds the delay after jitter.
 type ExponentialBackoff struct {
 	MaxAttempts  int
 	InitialDelay time.Duration
@@ -42,7 +45,7 @@ func (b ExponentialBackoff) NextDelay(attempt int) time.Duration {
 	if d > b.MaxDelay {
 		d = b.MaxDelay
 	}
-	return ApplyJitter(d, b.Jitter)
+	return jitterWithin(d, b.Jitter, b.MaxDelay)
 }
 
 func (b ExponentialBackoff) normalized() ExponentialBackoff {
@@ -55,7 +58,7 @@ func (b ExponentialBackoff) normalized() ExponentialBackoff {
 	if b.MaxDelay < b.InitialDelay {
 		b.MaxDelay = b.InitialDelay
 	}
-	if b.Multiplier < 1 {
+	if b.Multiplier < 1 || math.IsNaN(b.Multiplier) {
 		b.Multiplier = defaultMultiplier
 	}
 	b.Jitter = normalizeJitter(b.Jitter)

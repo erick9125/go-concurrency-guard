@@ -15,11 +15,21 @@ func ApplyJitter(delay time.Duration, jitter float64) time.Duration {
 	if jitter == 0 {
 		return delay
 	}
-
 	span := float64(delay) * jitter
-	min := float64(delay) - span
-	if min < 0 {
-		min = 0
+	return randomBetween(float64(delay)-span, float64(delay)+span)
+}
+
+// jitterWithin is ApplyJitter with the range cut at limit. Narrowing the
+// range, rather than clamping the result, keeps delays spread out instead of
+// piling them up at limit.
+func jitterWithin(delay time.Duration, jitter float64, limit time.Duration) time.Duration {
+	if jitter == 0 {
+		return delay
 	}
-	return time.Duration(min + rand.Float64()*(2*span))
+	span := float64(delay) * jitter
+	return randomBetween(float64(delay)-span, min(float64(delay)+span, float64(limit)))
+}
+
+func randomBetween(low, high float64) time.Duration {
+	return time.Duration(low + rand.Float64()*(high-low))
 }

@@ -26,6 +26,7 @@ func (p *Pool[T, R]) worker() {
 		select {
 		case j := <-p.queue.Recv():
 			current = j
+			j.awaitAnnounced()
 			// Job contexts observe the pool context asynchronously, so check
 			// it directly before starting anything.
 			if p.poolCtx.Err() != nil {
@@ -62,14 +63,13 @@ func (p *Pool[T, R]) runJob(j *job[T, R]) {
 	j.started = time.Now()
 	p.metrics.Started.Add(1)
 	p.metrics.InFlight.Add(1)
-	defer p.metrics.InFlight.Add(-1)
 	defer func() {
 		if j.cancel != nil {
 			j.cancel()
 		}
 	}()
 
-	p.callHook(p.cfg.hooks.OnStart, JobInfo{Index: j.index, Attempt: 1})
+	p.callHook(p.cfg.hooks.OnStart, j.info(1))
 
 	maxAttempts := 1
 	if p.cfg.retry != nil {
@@ -95,11 +95,9 @@ func (p *Pool[T, R]) runJob(j *job[T, R]) {
 
 		delay := p.cfg.retry.NextDelay(j.attempts)
 		p.metrics.Retried.Add(1)
-		p.callHook(p.cfg.hooks.OnRetry, JobInfo{
-			Index:   j.index,
-			Attempt: j.attempts,
-			Err:     lastErr,
-		})
+		info := j.info(j.attempts)
+		info.Err = lastErr
+		p.callHook(p.cfg.hooks.OnRetry, info)
 		if err := sleep(j.ctx, delay); err != nil {
 			lastErr = err
 			break
@@ -140,6 +138,8 @@ func (p *Pool[T, R]) record(j *job[T, R], value R, err error) {
 	var duration time.Duration
 	if !j.started.IsZero() {
 		duration = time.Since(j.started)
+		// Before the future completes, so waiters see an accurate count.
+		p.metrics.InFlight.Add(-1)
 	}
 	j.result = Result[T, R]{
 		Index:    j.index,
@@ -161,6 +161,8 @@ func (p *Pool[T, R]) record(j *job[T, R], value R, err error) {
 		// Dropped by Shutdown. The error may be the shutdown deadline, which
 		// is not a job timeout.
 		p.metrics.Cancelled.Add(1)
+	case errors.Is(err, ErrPanic):
+		// Counted in Panicked, even if the panic value is a context error.
 	case errors.Is(err, context.DeadlineExceeded):
 		p.metrics.TimedOut.Add(1)
 	case errors.Is(err, context.Canceled):
@@ -174,12 +176,10 @@ func (p *Pool[T, R]) notify(j *job[T, R]) {
 	if j.result.Err != nil {
 		hook = p.cfg.hooks.OnFailure
 	}
-	p.callHook(hook, JobInfo{
-		Index:    j.index,
-		Attempt:  j.attempts,
-		Err:      j.result.Err,
-		Duration: j.result.Duration,
-	})
+	info := j.info(j.attempts)
+	info.Err = j.result.Err
+	info.Duration = j.result.Duration
+	p.callHook(hook, info)
 }
 
 // notifyDropped runs the final hook of each job in order and releases it.
@@ -193,6 +193,7 @@ func (p *Pool[T, R]) notifyDropped(jobs []*job[T, R]) {
 		p.jobsWG.Done()
 		go p.notifyDropped(jobs[1:])
 	}()
+	jobs[0].awaitAnnounced()
 	p.notify(jobs[0])
 }
 

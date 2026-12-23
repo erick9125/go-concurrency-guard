@@ -5,6 +5,8 @@ import "time"
 const defaultFixedDelay = 100 * time.Millisecond
 
 // FixedBackoff waits the same duration after every failed attempt.
+// A Delay of zero or less falls back to 100ms, so a forgotten field cannot
+// cause a tight retry loop.
 type FixedBackoff struct {
 	MaxAttempts int
 	Delay       time.Duration
