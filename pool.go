@@ -26,7 +26,7 @@ type Pool[T, R any] struct {
 	poolCancel  context.CancelCauseFunc
 	stopWorkers chan struct{}
 	stopped     chan struct{}
-	nextIndex   atomic.Int64
+	nextID      atomic.Int64
 }
 
 // NewPool builds a pool and starts its workers immediately.
@@ -62,6 +62,12 @@ func (p *Pool[T, R]) startWorkers() {
 // Submit enqueues value for execution. The returned Future completes
 // when the job finishes, including retries.
 func (p *Pool[T, R]) Submit(ctx context.Context, value T, fn JobFunc[T, R]) (*Future[T, R], error) {
+	return p.submit(ctx, -1, value, fn)
+}
+
+// submit enqueues a job. A negative index means the job is not part of a
+// batch and uses its ID as index.
+func (p *Pool[T, R]) submit(ctx context.Context, index int, value T, fn JobFunc[T, R]) (*Future[T, R], error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -81,13 +87,23 @@ func (p *Pool[T, R]) Submit(ctx context.Context, value T, fn JobFunc[T, R]) (*Fu
 
 	jobCtx, cancel := mergeContext(ctx, p.poolCtx)
 	fut := newFuture[T, R]()
+	id := p.nextID.Add(1) - 1
+	if index < 0 {
+		index = int(id)
+	}
 	j := &job[T, R]{
-		index:  int(p.nextIndex.Add(1) - 1),
+		id:     id,
+		index:  index,
 		value:  value,
 		fn:     fn,
 		ctx:    jobCtx,
 		cancel: cancel,
 		future: fut,
+	}
+	if p.cfg.hooks.OnSubmit != nil {
+		j.announced = make(chan struct{})
+		// Deferred because the hook may call runtime.Goexit.
+		defer close(j.announced)
 	}
 
 	if err := p.queue.Send(ctx, j, p.cfg.queuePolicyInternal()); err != nil {
@@ -101,7 +117,7 @@ func (p *Pool[T, R]) Submit(ctx context.Context, value T, fn JobFunc[T, R]) (*Fu
 	}
 
 	p.metrics.Submitted.Add(1)
-	p.callHook(p.cfg.hooks.OnSubmit, JobInfo{Index: j.index})
+	p.callHook(p.cfg.hooks.OnSubmit, j.info(0))
 	return fut, nil
 }
 
@@ -130,7 +146,7 @@ func (p *Pool[T, R]) Run(ctx context.Context, values []T, fn JobFunc[T, R]) []Re
 
 	futures := make([]*Future[T, R], len(values))
 	for i, value := range values {
-		fut, err := p.Submit(ctx, value, fn)
+		fut, err := p.submit(ctx, i, value, fn)
 		if err != nil {
 			results[i] = Result[T, R]{Index: i, Input: value, Err: err}
 			if ctx.Err() != nil {
@@ -153,7 +169,6 @@ func (p *Pool[T, R]) Run(ctx context.Context, values []T, fn JobFunc[T, R]) []Re
 			results[i] = Result[T, R]{Index: i, Input: values[i], Err: err}
 			continue
 		}
-		res.Index = i
 		results[i] = res
 	}
 	return results

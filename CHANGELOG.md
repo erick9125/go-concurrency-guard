@@ -20,4 +20,8 @@ Initial release of Go Concurrency Guard.
 - A timed-out attempt reports both the deadline and the error returned by the job
 - `Submit` never accepts a job whose context has already ended
 - Jobs dropped by an expired `Shutdown` count as failed and trigger `OnFailure`
+- Exponential backoff never waits longer than `MaxDelay`, jitter included
+- Hooks receive a pool-wide `JobInfo.ID`, and `JobInfo.Index` matches `Result.Index`
+- `OnSubmit` always returns before the other hooks of its job start
+- `PanicError` exposes the original error when a job panics with one
 - Concurrent tests, race detector coverage, and benchmarks

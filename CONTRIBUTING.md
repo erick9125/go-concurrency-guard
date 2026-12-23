@@ -18,6 +18,14 @@ go test -race ./...
 go test -bench=. -benchmem ./...
 ```
 
+The race detector needs a C compiler. On Windows, install one (for example MinGW-w64) or run it in Docker from PowerShell:
+
+```powershell
+docker run --rm -v "${PWD}:/src" -w /src golang:1.27 go test -race ./...
+```
+
+CI runs the tests, the race detector, and the linters on every pull request.
+
 ## Pull requests
 
 - Keep changes focused.

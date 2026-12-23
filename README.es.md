@@ -105,11 +105,11 @@ guard.WithRetry(guard.ExponentialBackoff{
 })
 ```
 
-`MaxAttempts` incluye el primer intento. Un job siempre se ejecuta al menos una vez, aunque una `Strategy` propia devuelva menos de 1 en `Attempts`. El jitter reparte cada espera en `[delay*(1-jitter), delay*(1+jitter)]`.
+`MaxAttempts` incluye el primer intento. Un job siempre se ejecuta al menos una vez, aunque una `Strategy` propia devuelva menos de 1 en `Attempts`. El jitter reparte cada espera en `[delay*(1-jitter), delay*(1+jitter)]`; el backoff exponencial recorta ese rango en `MaxDelay`. Un `Delay` o `InitialDelay` en cero usa 100 ms.
 
 ## Panic recovery y shutdown
 
-La recuperación de panics está activa por defecto. Un panic se convierte en `*PanicError` y el worker sigue vivo. Los panics no se reintentan.
+La recuperación de panics está activa por defecto. Un panic se convierte en `*PanicError` y el worker sigue vivo. `errors.Is` reconoce `ErrPanic` y también el error original, si el job hizo panic con uno. Los panics no se reintentan.
 
 Un job que termina su goroutine con `runtime.Goexit` (por ejemplo, con `t.FailNow`) falla con `ErrJobExited`. No se reintenta y el pool reemplaza el worker.
 
@@ -120,6 +120,8 @@ Un job que termina su goroutine con `runtime.Goexit` (por ejemplo, con `t.FailNo
 ## Estadísticas y hooks
 
 Con el pool en reposo, `Submitted` es igual a `Succeeded + Failed`. Los jobs con timeout o cancelados forman parte de `Failed`. Los envíos que no entran en la cola no cuentan como enviados; solo los rechazados con `ErrQueueFull` suman en `Rejected`.
+
+`JobInfo.Index` coincide con `Result.Index`, y `JobInfo.ID` es único en el pool, lo que distingue jobs de distintas llamadas a `Run`. `OnSubmit` termina antes de que empiecen los demás hooks del mismo job, así que conviene que sea rápido: retrasa el job y ocupa un worker.
 
 Los jobs que un `Shutdown` vencido descarta de la cola nunca empiezan: disparan `OnFailure` con `Attempt` 0 y sin `OnStart`.
 

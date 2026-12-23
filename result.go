@@ -28,8 +28,12 @@ func (e *PanicError) Error() string {
 	return fmt.Sprintf("guard: job panicked: %v", e.Value)
 }
 
-func (e *PanicError) Unwrap() error {
-	return ErrPanic
+// Unwrap exposes ErrPanic and, when the job panicked with an error, that error.
+func (e *PanicError) Unwrap() []error {
+	if cause, ok := e.Value.(error); ok {
+		return []error{ErrPanic, cause}
+	}
+	return []error{ErrPanic}
 }
 
 func newPanicError(value any) *PanicError {

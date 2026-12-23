@@ -1,6 +1,7 @@
 package retry
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -40,6 +41,37 @@ func TestExponentialBackoffGrowsAndCaps(t *testing.T) {
 	}
 	if got := b.NextDelay(3); got != 25*time.Millisecond {
 		t.Fatalf("attempt 3 delay = %s, want 25ms cap", got)
+	}
+}
+
+func TestExponentialJitterRespectsMaxDelay(t *testing.T) {
+	const samples = 2000
+	b := ExponentialBackoff{InitialDelay: time.Second, MaxDelay: time.Second, Jitter: 0.5}
+
+	atMax := 0
+	for i := 0; i < samples; i++ {
+		got := b.NextDelay(3)
+		if got < 500*time.Millisecond || got > time.Second {
+			t.Fatalf("delay %s outside [500ms, 1s]", got)
+		}
+		if got > 999*time.Millisecond {
+			atMax++
+		}
+	}
+	if atMax > samples/10 {
+		t.Fatalf("%d of %d delays piled up at MaxDelay", atMax, samples)
+	}
+}
+
+func TestNaNFallsBackToDefaults(t *testing.T) {
+	b := ExponentialBackoff{
+		InitialDelay: 10 * time.Millisecond,
+		MaxDelay:     time.Second,
+		Multiplier:   math.NaN(),
+		Jitter:       math.NaN(),
+	}
+	if got := b.NextDelay(2); got != 20*time.Millisecond {
+		t.Fatalf("NextDelay(2) = %s, want 20ms", got)
 	}
 }
 
